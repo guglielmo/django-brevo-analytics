@@ -4,6 +4,7 @@ from django.http import JsonResponse, HttpResponseBadRequest
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from datetime import datetime
 from .models import BrevoMessage, BrevoEmail
@@ -310,18 +311,52 @@ def brevo_webhook(request):
             initial_status = 'sent'
             initial_events = []
 
-        # Create BrevoEmail
-        email = BrevoEmail.objects.create(
-            brevo_message_id=message_id,
-            message=message,
-            sender_email=sender if sender else None,
-            recipient_email=email_address,
-            sent_at=event_datetime,
-            current_status=initial_status,
-            events=initial_events,
-            tags=tags,
-        )
-        logger.info(f"Created new email: {message_id} to {email_address} from {sender}")
+        # Create BrevoEmail. Due eventi della stessa email (es. 'request' e
+        # 'delivered' a pochi ms) possono non trovare la riga e crearla
+        # entrambi: con ATOMIC_REQUESTS la riga del primo diventa visibile solo
+        # al commit della sua richiesta, e l'INSERT del secondo fallisce sul
+        # vincolo unico (#26). Il savepoint lascia usabile la transazione della
+        # richiesta, e l'evento si aggiunge alla riga creata dall'altra: dopo il
+        # conflitto la riga è confermata, e con READ COMMITTED (il default di
+        # Django) si vede.
+        try:
+            with transaction.atomic():
+                email = BrevoEmail.objects.create(
+                    brevo_message_id=message_id,
+                    message=message,
+                    sender_email=sender if sender else None,
+                    recipient_email=email_address,
+                    sent_at=event_datetime,
+                    current_status=initial_status,
+                    events=initial_events,
+                    tags=tags,
+                )
+        except IntegrityError:
+            email = (
+                BrevoEmail.objects.select_related('message')
+                .filter(brevo_message_id=message_id, recipient_email=email_address)
+                .first()
+            )
+            if email is None:
+                if not BrevoEmail.objects.all_unfiltered().filter(
+                    brevo_message_id=message_id, recipient_email=email_address
+                ).exists():
+                    raise
+                # La riga c'è ma il manager la nasconde: è di un mittente fuori
+                # da ALLOWED_SENDERS (l'evento non porta il mittente o ne porta
+                # un altro). Si ignora come un mittente non autorizzato, invece
+                # di un 500 a ogni evento di quell'email.
+                logger.warning(
+                    f"Ignoring {event_type} event for {message_id}: the email exists "
+                    f"but its sender is not allowed"
+                )
+                return JsonResponse({'status': 'ignored', 'reason': 'unauthorized_sender'})
+            logger.info(
+                f"Email created by a concurrent request, adding {event_type} to it: "
+                f"{message_id} to {email_address}"
+            )
+        else:
+            logger.info(f"Created new email: {message_id} to {email_address} from {sender}")
 
     # 4. Build event data with extra fields
     extra_data = {}

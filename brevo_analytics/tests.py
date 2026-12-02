@@ -5,7 +5,7 @@ from unittest import mock, skipUnless
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, connections, transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django.core.management import call_command
@@ -1501,6 +1501,141 @@ class DeferredStatsConcurrencyTestCase(TransactionTestCase):
                 first.join(10)
                 second.join(10)
         self.assertEqual(order, ['J1', 'J2'])
+
+
+RACE_MESSAGE_ID = '<202612021519.68516425816@smtp-relay.mailin.fr>'
+
+
+def _post_creation_event(client, event, ts):
+    """Evento di creazione ('request' o 'delivered') per la stessa email."""
+    return client.post(
+        '/brevo-analytics/webhook/',
+        data=json.dumps({
+            'event': event,
+            'message-id': RACE_MESSAGE_ID,
+            'email': 'utente@example.com',
+            'subject': 'Conferma',
+            'ts_event': ts,
+            'sender': 'noreply@example.com',
+        }),
+        content_type='application/json',
+    )
+
+
+class WebhookConcurrentCreationTestCase(TestCase):
+    """
+    Due eventi della stessa email che non trovano la riga e la creano entrambi
+    (#26): la riga compare fra la ricerca e l'INSERT, come se un'altra
+    richiesta l'avesse appena confermata. TestCase gira in una transazione,
+    come una richiesta con ATOMIC_REQUESTS.
+    """
+
+    def test_sent_attaches_to_row_created_meanwhile_by_delivered(self):
+        ts = int(time.time())
+        original = BrevoMessage.objects.get_or_create
+
+        def competing_delivered(**kwargs):
+            message, created = original(**kwargs)
+            competitor = BrevoEmail.objects.create(
+                brevo_message_id=RACE_MESSAGE_ID, message=message,
+                recipient_email='utente@example.com', sent_at=timezone.now(),
+                current_status='delivered',
+                events=[{'type': 'sent', 'timestamp': 't0', 'inferred': True}],
+            )
+            competitor.add_event('delivered', 't0')
+            return message, created
+
+        with mock.patch.object(BrevoMessage.objects, 'get_or_create', competing_delivered):
+            response = _post_creation_event(self.client, 'request', ts)
+
+        self.assertEqual(response.status_code, 200)
+        email = BrevoEmail.objects.get(brevo_message_id=RACE_MESSAGE_ID)
+        self.assertEqual(email.current_status, 'delivered')
+        # il 'sent' vero sostituisce quello dedotto dal 'delivered'
+        self.assertEqual([e['type'] for e in email.events], ['delivered', 'sent'])
+        self.assertFalse(any(e.get('inferred') for e in email.events))
+        self.assertEqual(email.message.total_sent, 1)
+        self.assertEqual(email.message.total_delivered, 1)
+
+    @override_settings(BREVO_ANALYTICS={
+        'ALLOWED_SENDERS': ['noreply@example.com'], 'EXCLUDED_RECIPIENT_DOMAINS': [],
+    })
+    def test_row_of_a_sender_not_allowed_is_ignored_without_errors(self):
+        """
+        La riga c'è ma il manager la nasconde (mittente fuori da
+        ALLOWED_SENDERS): l'evento si ignora come per un mittente non
+        autorizzato, invece di un 500 a ogni evento di quell'email.
+        """
+        message = BrevoMessage.objects.create(subject='Conferma', sent_date=timezone.now().date())
+        hidden = BrevoEmail.objects.create(
+            brevo_message_id=RACE_MESSAGE_ID, message=message, sender_email='altro@example.org',
+            recipient_email='utente@example.com', sent_at=timezone.now(),
+            events=[{'type': 'sent', 'timestamp': 't0'}],
+        )
+
+        response = _post_creation_event(self.client, 'delivered', int(time.time()))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'status': 'ignored', 'reason': 'unauthorized_sender'})
+        hidden.refresh_from_db()
+        self.assertEqual([e['type'] for e in hidden.events], ['sent'])
+
+
+@skipUnless(connection.vendor == 'postgresql',
+            "serve un database con transazioni concorrenti vere (TEST_DB=postgres)")
+class WebhookConcurrentCreationPostgresTestCase(TransactionTestCase):
+    """
+    Il caso dello staging (#26): 'request' e 'delivered' della stessa email in
+    due richieste parallele con ATOMIC_REQUESTS. L'INSERT del 'delivered'
+    attende il commit del 'request' e poi trova la riga già presente.
+    """
+
+    def test_delivered_while_sent_is_not_committed(self):
+        ts = int(time.time())
+        saved, may_commit = threading.Event(), threading.Event()
+        outcome = {}
+
+        def sent_request():
+            try:
+                with transaction.atomic():
+                    outcome['sent'] = _post_creation_event(Client(), 'request', ts)
+                    saved.set()
+                    may_commit.wait(10)
+            finally:
+                connections.close_all()
+
+        def delivered_request():
+            try:
+                with transaction.atomic():
+                    outcome['delivered'] = _post_creation_event(Client(), 'delivered', ts)
+            except Exception as exc:
+                outcome['error'] = exc
+            finally:
+                connections.close_all()
+
+        first = threading.Thread(target=sent_request)
+        second = threading.Thread(target=delivered_request)
+        first.start()
+        try:
+            self.assertTrue(saved.wait(10))
+            second.start()
+            second.join(0.5)
+            self.assertTrue(second.is_alive())  # in attesa del commit del 'request'
+        finally:
+            may_commit.set()
+            first.join(10)
+            if second.ident is not None:
+                second.join(10)
+
+        self.assertIsNone(outcome.get('error'))
+        self.assertEqual(outcome['sent'].status_code, 200)
+        self.assertEqual(outcome['delivered'].status_code, 200)
+        email = BrevoEmail.objects.get(brevo_message_id=RACE_MESSAGE_ID)
+        self.assertEqual(email.current_status, 'delivered')
+        self.assertEqual([e['type'] for e in email.events], ['sent', 'delivered'])
+        self.assertFalse(any(e.get('inferred') for e in email.events))
+        self.assertEqual(email.message.total_sent, 1)
+        self.assertEqual(email.message.total_delivered, 1)
 
 
 def _write_logs_csv(rows):
