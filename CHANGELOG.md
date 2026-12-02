@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-02
+
 ### Fixed
 
 - Webhook: two events of the same email that both find no row (typically `request` and `delivered` a few milliseconds apart) no longer fail with `IntegrityError` on `unique_brevo_email_mid_recipient` and a 500. With `ATOMIC_REQUESTS` the row created by the first request is visible only when that request commits, so the second one tried to create it again. The `INSERT` now runs in a savepoint: on the conflict the webhook re-reads the row created by the other request and adds the event to it (#26). If that row exists but belongs to a sender outside `ALLOWED_SENDERS`, the event is acknowledged as `unauthorized_sender` (200) instead of failing with a 500 at every event of that email. Requires the default `READ COMMITTED` isolation level, like Django's `get_or_create`.
 - README: Brevo now supports per-recipient tracking consent ("Per-contact pixel tracking consent", `contactPixelTrackingConsent` at send time). The README said it could not be done; it now documents both account options (global anonymization, per-contact consent), the result of the tests on a real account, and what the package does and does not support yet (#24).
+
+### Changed
+
+- Package metadata: Python 3.12 and 3.13 classifiers (#19).
 
 ## [0.12.0] - 2026-10-29
 
